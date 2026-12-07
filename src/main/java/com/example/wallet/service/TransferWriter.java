@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -57,7 +58,7 @@ public class TransferWriter {
         }
 
         if (from.getBalancePaise() < request.amountPaise()) {
-            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "INSUFFICIENT_FUNDS",
+            throw new ApiException(HttpStatus.UNPROCESSABLE_CONTENT, "INSUFFICIENT_FUNDS",
                     "Transfer would take the balance below zero");
         }
 
@@ -77,7 +78,7 @@ public class TransferWriter {
                 to.getBalancePaise(),
                 idempotencyKey,
                 requestHash,
-                Instant.now());
+                Instant.now().truncatedTo(ChronoUnit.MICROS));
 
         transfers.saveAndFlush(transfer);
         return TransferResponse.from(transfer);

@@ -4,8 +4,12 @@ import com.example.wallet.error.ApiError;
 import com.example.wallet.web.dto.AccountResponse;
 import com.example.wallet.web.dto.TransferResponse;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 
@@ -14,6 +18,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@AutoConfigureTestRestTemplate
 @ActiveProfiles("test")
 class WalletApiIntegrationTest extends ApiTestSupport {
 
@@ -45,7 +50,7 @@ class WalletApiIntegrationTest extends ApiTestSupport {
 
         ResponseEntity<ApiError> response = transferExpectingError(from.id(), to.id(), 1_500, null);
 
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_CONTENT);
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().code()).isEqualTo("INSUFFICIENT_FUNDS");
         assertThat(balance(from.id()).balancePaise()).isEqualTo(1_000);
@@ -66,6 +71,7 @@ class WalletApiIntegrationTest extends ApiTestSupport {
         assertThat(second.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         assertThat(second.getBody()).isNotNull();
         assertThat(second.getBody().transferId()).isEqualTo(first.getBody().transferId());
+        assertThat(second.getBody().createdAt()).isEqualTo(first.getBody().createdAt());
         assertThat(balance(from.id()).balancePaise()).isEqualTo(7_000);
         assertThat(balance(to.id()).balancePaise()).isEqualTo(3_000);
     }
@@ -125,5 +131,36 @@ class WalletApiIntegrationTest extends ApiTestSupport {
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().code()).isEqualTo("VALIDATION_ERROR");
         assertThat(balance(account.id()).balancePaise()).isZero();
+    }
+
+    @Test
+    void unknownPathReturns404() {
+        ResponseEntity<ApiError> response = rest.getForEntity("/does-not-exist", ApiError.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("NOT_FOUND");
+    }
+
+    @Test
+    void wrongMethodReturns405() {
+        ResponseEntity<ApiError> response = rest.getForEntity("/transfers", ApiError.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("METHOD_NOT_ALLOWED");
+    }
+
+    @Test
+    void unsupportedMediaTypeReturns415() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.TEXT_PLAIN);
+
+        ResponseEntity<ApiError> response = rest.postForEntity(
+                "/accounts", new HttpEntity<>("hello", headers), ApiError.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNSUPPORTED_MEDIA_TYPE);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("UNSUPPORTED_MEDIA_TYPE");
     }
 }

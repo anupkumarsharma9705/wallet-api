@@ -3,8 +3,8 @@
 A small wallet service built with Java 21 and Spring Boot. Accounts hold a balance in integer
 paise; deposits and transfers are checked so a balance can never go below zero.
 
-It implements the core brief plus all three stretches: idempotency keys, a concurrent-transfer
-conservation test, and persistence across a restart.
+It implements the core brief plus all three stretches: idempotency keys on transfers, a
+concurrent-transfer conservation test, and persistence across a restart.
 
 ## Run it
 
@@ -53,7 +53,7 @@ curl -s -X POST http://localhost:8080/transfers \
   -d '{"fromAccountId":1,"toAccountId":2,"amountPaise":3000}'
 # {"transferId":1,"fromAccountId":1,"toAccountId":2,"amountPaise":3000,
 #  "fromBalancePaise":7000,"toBalancePaise":3000,
-#  "createdAt":"2026-12-07T15:09:02.584706300Z"}
+#  "createdAt":"2026-12-07T15:09:02.584706Z"}
 
 # Read both balances
 curl -s http://localhost:8080/accounts/1/balance
@@ -82,6 +82,10 @@ curl -s http://localhost:8080/accounts/2/balance
 Repeat the same transfer with the same `Idempotency-Key` and money moves once. The response is the
 original transfer, including the original balances.
 
+Idempotency is implemented on `POST /transfers`, which is where duplicate money movement matters
+most. Deposits are not idempotent: retrying `POST /accounts/{id}/deposits` credits the account
+again. Deposit idempotency was outside the core brief and is not wired to this header.
+
 ```bash
 # First request: moves 1,000 paise and returns transferId 2
 curl -s -X POST http://localhost:8080/transfers \
@@ -90,7 +94,7 @@ curl -s -X POST http://localhost:8080/transfers \
   -d '{"fromAccountId":1,"toAccountId":2,"amountPaise":1000}'
 # {"transferId":2,"fromAccountId":1,"toAccountId":2,"amountPaise":1000,
 #  "fromBalancePaise":6000,"toBalancePaise":4000,
-#  "createdAt":"2026-12-07T15:09:17.744839100Z"}
+#  "createdAt":"2026-12-07T15:09:17.744839Z"}
 
 # Same key and same payload: same transferId, balances unchanged
 curl -s -X POST http://localhost:8080/transfers \
@@ -99,7 +103,7 @@ curl -s -X POST http://localhost:8080/transfers \
   -d '{"fromAccountId":1,"toAccountId":2,"amountPaise":1000}'
 # {"transferId":2,"fromAccountId":1,"toAccountId":2,"amountPaise":1000,
 #  "fromBalancePaise":6000,"toBalancePaise":4000,
-#  "createdAt":"2026-12-07T15:09:17Z"}
+#  "createdAt":"2026-12-07T15:09:17.744839Z"}
 
 # Same key, different payload: refused
 curl -s -i -X POST http://localhost:8080/transfers \
@@ -123,10 +127,12 @@ curl -s -i -X POST http://localhost:8080/transfers \
 | `GET` | `/accounts/{id}/balance` | none | `200` balance | `404` account |
 | `POST` | `/transfers` | `{"fromAccountId":1,"toAccountId":2,"amountPaise":3000}` | `201` transfer | `400` validation/self-transfer/overflow, `404` account, `422` insufficient funds, `409` key reuse |
 
-`POST /transfers` also accepts an optional `Idempotency-Key` header, up to 128 characters.
+`POST /transfers` also accepts an optional `Idempotency-Key` header, up to 128 characters. Deposits
+do not currently accept this header.
 
 Errors have the shape `{"code":"...","message":"..."}`. Codes: `VALIDATION_ERROR`,
-`INVALID_REQUEST`, `ACCOUNT_NOT_FOUND`, `SAME_ACCOUNT`, `INSUFFICIENT_FUNDS`, `AMOUNT_OVERFLOW`,
+`INVALID_REQUEST`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`,
+`ACCOUNT_NOT_FOUND`, `SAME_ACCOUNT`, `INSUFFICIENT_FUNDS`, `AMOUNT_OVERFLOW`,
 `INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, `INTERNAL_ERROR`.
 
 ## How it works
@@ -159,23 +165,30 @@ Windows:
 .\mvnw.cmd test
 ```
 
-Eight tests run against a real HTTP server with an in-memory H2 database:
+Thirteen tests run against a real HTTP server with an in-memory H2 database:
 
 - `transferMovesMoneyAndUpdatesBothBalances` — the required successful transfer. Deposits 10,000
   paise, transfers 3,000, asserts `201` and balances `7000` / `3000` through the API.
 - `transferIsRefusedWhenBalanceWouldGoNegative` — the required refused transfer. Deposits 1,000,
   transfers 1,500, asserts `422 INSUFFICIENT_FUNDS` and both balances unchanged.
-- `repeatedIdempotencyKeyDoesNotMoveMoneyTwice` — replay returns the same transfer id and leaves
-  balances unchanged.
+- `repeatedIdempotencyKeyDoesNotMoveMoneyTwice` — replay returns the same transfer id, timestamp,
+  and balances.
 - `reusingIdempotencyKeyWithDifferentPayloadIsRejected` — `409 IDEMPOTENCY_KEY_REUSED`, no movement.
 - `selfTransferIsRejected`, `missingAccountReturns404`, `depositMustBePositive` — edge cases.
+- `unknownPathReturns404`, `wrongMethodReturns405`, `unsupportedMediaTypeReturns415` — framework-level
+  client errors keep the JSON error shape and the correct 4xx status.
 - `concurrentTransfersConserveMoney` — 50 transfers of 100 paise from A to B with 10 threads. All
   return `201`, final balances are `5000` / `5000`, and the total remains `10,000`.
+- `concurrentSameKeyWithDifferentPayloadMovesMoneyOnce` — two simultaneous transfers reuse one key
+  on disjoint account pairs. One returns `201`, the other `409 IDEMPOTENCY_KEY_REUSED`, and only one
+  pair moves.
+- `bidirectionalTransfersConserveMoneyAndDoNotDeadlock` — 50 transfers alternating A to B and B to A
+  with 10 threads. All return `201`, and both balances return to `10,000`.
 
 Last observed run:
 
 ```text
-Tests run: 8, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 13, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
@@ -195,13 +208,13 @@ were still `6000` / `4000`. To reset the data, stop the app and delete `data/`.
 
 Core complete. All three stretches complete:
 
-- Idempotency keys — done, with replay and key-reuse tests.
-- Concurrent transfers — done, 50 concurrent transfers conserve money.
+- Idempotency keys on transfers — done, with replay, key-reuse, and concurrent-race tests.
+- Concurrent transfers — done, in both directions, and 50 concurrent transfers conserve money.
 - Restart persistence — done with the H2 file database.
 
-Not done: authentication, a live deployment URL, PostgreSQL, and a UI. A live URL was welcome but
-never required; H2 file storage on a cloud host with an ephemeral disk would not survive a restart
-anyway.
+Not done: authentication, idempotency for deposits (transfers are covered), a live deployment URL,
+PostgreSQL, and a UI. A live URL was welcome but never required; H2 file storage on a cloud host with
+an ephemeral disk would not survive a restart anyway.
 
 ## What I would change
 
@@ -209,12 +222,17 @@ anyway.
 by knowing its id. That is acceptable for a scoped take-home, but it would be the first thing to fix
 before this was anywhere near real money.
 
+## How this was built
+
+Built with Codex as the coding assistant. I reviewed its output, ran the test suite and the API
+commands below, and fixed the issues those checks exposed. The commits are kept in small logical
+steps so the work is easy to follow.
+
 ## Verification
 
-Environment: Windows 11, Java 21.0.2, Maven wrapper 3.9.12.
+Environment: Windows 11, Java 21.0.2, Spring Boot 4.2.0, Maven 3.9.12 via the wrapper.
 
-- `.\mvnw.cmd test` → `Tests run: 8, Failures: 0, Errors: 0, Skipped: 0`, `BUILD SUCCESS`,
-  total time 24.873 s.
+- `.\mvnw.cmd test` → `Tests run: 13, Failures: 0, Errors: 0, Skipped: 0`, `BUILD SUCCESS`.
 - `.\mvnw.cmd spring-boot:run` → `Started WalletApiApplication`, listening on port 8080.
 - `curl.exe` against the running app, with these observed results:
   - create accounts → `201`, ids 1 and 2, balance 0
@@ -224,9 +242,12 @@ Environment: Windows 11, Java 21.0.2, Maven wrapper 3.9.12.
   - self-transfer → `400 SAME_ACCOUNT`
   - deposit 0 → `400 VALIDATION_ERROR`
   - missing account → `404 ACCOUNT_NOT_FOUND`
-  - idempotent replay of 1,000 → same `transferId`, balances stayed `6000` / `4000`
+  - idempotent replay of 1,000 → same `transferId`, timestamp, and balances `6000` / `4000`
   - same key, different amount → `409 IDEMPOTENCY_KEY_REUSED`
-- The H2 file on disk was 57,344 bytes after the first run. After restart, balances were still
+  - unknown path → `404 NOT_FOUND`
+  - wrong method → `405 METHOD_NOT_ALLOWED`
+  - unsupported content type → `415 UNSUPPORTED_MEDIA_TYPE`
+- The H2 file on disk was 40,960 bytes after the run. After restart, balances were still
   `6000` / `4000`.
 
 Because PowerShell 5.1 mangles inline JSON quotes, the Windows curl commands were run as

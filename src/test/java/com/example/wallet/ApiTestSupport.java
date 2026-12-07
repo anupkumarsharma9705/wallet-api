@@ -8,7 +8,7 @@ import com.example.wallet.web.dto.DepositRequest;
 import com.example.wallet.web.dto.TransferRequest;
 import com.example.wallet.web.dto.TransferResponse;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -75,7 +75,7 @@ public abstract class ApiTestSupport {
                 ApiError.class);
     }
 
-    private HttpHeaders headers(String idempotencyKey) {
+    protected HttpHeaders headers(String idempotencyKey) {
         HttpHeaders headers = new HttpHeaders();
         if (idempotencyKey != null) {
             headers.set("Idempotency-Key", idempotencyKey);
