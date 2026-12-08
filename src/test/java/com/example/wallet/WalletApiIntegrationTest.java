@@ -8,11 +8,13 @@ import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRe
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -95,6 +97,21 @@ class WalletApiIntegrationTest extends ApiTestSupport {
     }
 
     @Test
+    void blankIdempotencyKeyIsRejected() {
+        AccountResponse from = createAccount("Asha");
+        AccountResponse to = createAccount("Ravi");
+        deposit(from.id(), 1_000);
+
+        ResponseEntity<ApiError> response = transferExpectingError(from.id(), to.id(), 100, "   ");
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("INVALID_IDEMPOTENCY_KEY");
+        assertThat(balance(from.id()).balancePaise()).isEqualTo(1_000);
+        assertThat(balance(to.id()).balancePaise()).isZero();
+    }
+
+    @Test
     void selfTransferIsRejected() {
         AccountResponse account = createAccount("Asha");
         deposit(account.id(), 1_000);
@@ -134,6 +151,55 @@ class WalletApiIntegrationTest extends ApiTestSupport {
     }
 
     @Test
+    void fractionalTransferAmountIsRejected() {
+        AccountResponse from = createAccount("Asha");
+        AccountResponse to = createAccount("Ravi");
+        deposit(from.id(), 1_000);
+        String json = """
+                {"fromAccountId":%d,"toAccountId":%d,"amountPaise":100.9}
+                """.formatted(from.id(), to.id());
+
+        ResponseEntity<ApiError> response = postJsonExpectingError("/transfers", json, headers(null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("INVALID_REQUEST");
+        assertThat(balance(from.id()).balancePaise()).isEqualTo(1_000);
+        assertThat(balance(to.id()).balancePaise()).isZero();
+    }
+
+    @Test
+    void fractionalDepositIsRejected() {
+        AccountResponse account = createAccount("Asha");
+
+        ResponseEntity<ApiError> response = postJsonExpectingError(
+                "/accounts/" + account.id() + "/deposits", "{\"amountPaise\":100.9}", headers(null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("INVALID_REQUEST");
+        assertThat(balance(account.id()).balancePaise()).isZero();
+    }
+
+    @Test
+    void fractionalAccountIdIsRejected() {
+        AccountResponse from = createAccount("Asha");
+        AccountResponse to = createAccount("Ravi");
+        deposit(from.id(), 1_000);
+        String json = """
+                {"fromAccountId":%d.9,"toAccountId":%d,"amountPaise":100}
+                """.formatted(from.id(), to.id());
+
+        ResponseEntity<ApiError> response = postJsonExpectingError("/transfers", json, headers(null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("INVALID_REQUEST");
+        assertThat(balance(from.id()).balancePaise()).isEqualTo(1_000);
+        assertThat(balance(to.id()).balancePaise()).isZero();
+    }
+
+    @Test
     void unknownPathReturns404() {
         ResponseEntity<ApiError> response = rest.getForEntity("/does-not-exist", ApiError.class);
 
@@ -147,6 +213,7 @@ class WalletApiIntegrationTest extends ApiTestSupport {
         ResponseEntity<ApiError> response = rest.getForEntity("/transfers", ApiError.class);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
+        assertThat(response.getHeaders().getAllow()).contains(HttpMethod.POST);
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().code()).isEqualTo("METHOD_NOT_ALLOWED");
     }
@@ -162,5 +229,35 @@ class WalletApiIntegrationTest extends ApiTestSupport {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNSUPPORTED_MEDIA_TYPE);
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().code()).isEqualTo("UNSUPPORTED_MEDIA_TYPE");
+    }
+
+    @Test
+    void unsupportedAcceptOnErrorStillReturnsJson() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.APPLICATION_XML));
+
+        ResponseEntity<ApiError> response = rest.exchange(
+                "/accounts/999999/balance", HttpMethod.GET, new HttpEntity<>(headers), ApiError.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("ACCOUNT_NOT_FOUND");
+    }
+
+    @Test
+    void unsupportedAcceptOnSuccessReturnsNotAcceptable() {
+        AccountResponse account = createAccount("Asha");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.APPLICATION_XML));
+
+        ResponseEntity<ApiError> response = rest.exchange(
+                "/accounts/" + account.id() + "/balance",
+                HttpMethod.GET,
+                new HttpEntity<>(headers),
+                ApiError.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_ACCEPTABLE);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo("NOT_ACCEPTABLE");
     }
 }

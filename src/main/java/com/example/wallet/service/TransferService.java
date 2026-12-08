@@ -67,10 +67,14 @@ public class TransferService {
     }
 
     private String normalizeKey(String header) {
-        if (header == null || header.isBlank()) {
+        if (header == null) {
             return null;
         }
         String key = header.trim();
+        if (key.isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY",
+                    "Idempotency-Key must not be blank");
+        }
         if (key.length() > MAX_KEY_LENGTH) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY",
                     "Idempotency-Key must be at most " + MAX_KEY_LENGTH + " characters");

@@ -127,18 +127,25 @@ curl -s -i -X POST http://localhost:8080/transfers \
 | `GET` | `/accounts/{id}/balance` | none | `200` balance | `404` account |
 | `POST` | `/transfers` | `{"fromAccountId":1,"toAccountId":2,"amountPaise":3000}` | `201` transfer | `400` validation/self-transfer/overflow, `404` account, `422` insufficient funds, `409` key reuse |
 
-`POST /transfers` also accepts an optional `Idempotency-Key` header, up to 128 characters. Deposits
-do not currently accept this header.
+`POST /transfers` also accepts an optional `Idempotency-Key` header, up to 128 characters. A header
+that is present but empty or whitespace-only is rejected with `400 INVALID_IDEMPOTENCY_KEY`; only an
+absent header means "no key". Deposits do not currently accept this header.
+
+A `405` response includes an `Allow` header listing the supported methods. Error responses always use
+`application/json`, including when the request's `Accept` header does not include JSON: error paths
+keep their real status (for example `404 ACCOUNT_NOT_FOUND`) and JSON body, while a successful
+response that cannot satisfy `Accept` returns `406 NOT_ACCEPTABLE` in JSON.
 
 Errors have the shape `{"code":"...","message":"..."}`. Codes: `VALIDATION_ERROR`,
-`INVALID_REQUEST`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`,
+`INVALID_REQUEST`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`, `UNSUPPORTED_MEDIA_TYPE`, `NOT_ACCEPTABLE`,
 `ACCOUNT_NOT_FOUND`, `SAME_ACCOUNT`, `INSUFFICIENT_FUNDS`, `AMOUNT_OVERFLOW`,
 `INVALID_IDEMPOTENCY_KEY`, `IDEMPOTENCY_KEY_REUSED`, `INTERNAL_ERROR`.
 
 ## How it works
 
 - **Integer money.** `balance_paise` and `amount_paise` are `BIGINT`, so there is no floating point
-  or currency rounding. All API amounts are in paise.
+  or currency rounding. All API amounts are in paise. JSON numbers must be integers: fractional
+  values such as `100.9` for an amount or account id return `400 INVALID_REQUEST` and move no money.
 - **One transaction per transfer.** `TransferWriter` locks both account rows with
   `PESSIMISTIC_WRITE`, checks the debit balance, updates both accounts, and inserts the transfer row
   in a single transaction. A failure rolls back both sides.
@@ -165,7 +172,7 @@ Windows:
 .\mvnw.cmd test
 ```
 
-Thirteen tests run against a real HTTP server with an in-memory H2 database:
+Nineteen tests run against a real HTTP server with an in-memory H2 database:
 
 - `transferMovesMoneyAndUpdatesBothBalances` — the required successful transfer. Deposits 10,000
   paise, transfers 3,000, asserts `201` and balances `7000` / `3000` through the API.
@@ -174,9 +181,19 @@ Thirteen tests run against a real HTTP server with an in-memory H2 database:
 - `repeatedIdempotencyKeyDoesNotMoveMoneyTwice` — replay returns the same transfer id, timestamp,
   and balances.
 - `reusingIdempotencyKeyWithDifferentPayloadIsRejected` — `409 IDEMPOTENCY_KEY_REUSED`, no movement.
+- `blankIdempotencyKeyIsRejected` — a present-but-blank key returns `400 INVALID_IDEMPOTENCY_KEY`
+  and moves no money.
 - `selfTransferIsRejected`, `missingAccountReturns404`, `depositMustBePositive` — edge cases.
+- `fractionalTransferAmountIsRejected`, `fractionalDepositIsRejected`,
+  `fractionalAccountIdIsRejected` — fractional JSON numbers return `400 INVALID_REQUEST` instead of
+  being silently truncated, and balances stay unchanged.
 - `unknownPathReturns404`, `wrongMethodReturns405`, `unsupportedMediaTypeReturns415` — framework-level
-  client errors keep the JSON error shape and the correct 4xx status.
+  client errors keep the JSON error shape and the correct 4xx status. The `405` also carries
+  `Allow: POST`.
+- `unsupportedAcceptOnErrorStillReturnsJson` — an XML `Accept` header cannot hide a `404`; the error
+  keeps its real status and JSON body.
+- `unsupportedAcceptOnSuccessReturnsNotAcceptable` — a successful response that cannot satisfy
+  `Accept` returns `406 NOT_ACCEPTABLE` in JSON.
 - `concurrentTransfersConserveMoney` — 50 transfers of 100 paise from A to B with 10 threads. All
   return `201`, final balances are `5000` / `5000`, and the total remains `10,000`.
 - `concurrentSameKeyWithDifferentPayloadMovesMoneyOnce` — two simultaneous transfers reuse one key
@@ -188,7 +205,7 @@ Thirteen tests run against a real HTTP server with an in-memory H2 database:
 Last observed run:
 
 ```text
-Tests run: 13, Failures: 0, Errors: 0, Skipped: 0
+Tests run: 19, Failures: 0, Errors: 0, Skipped: 0
 BUILD SUCCESS
 ```
 
@@ -232,7 +249,7 @@ steps so the work is easy to follow.
 
 Environment: Windows 11, Java 21.0.2, Spring Boot 4.2.0, Maven 3.9.12 via the wrapper.
 
-- `.\mvnw.cmd test` → `Tests run: 13, Failures: 0, Errors: 0, Skipped: 0`, `BUILD SUCCESS`.
+- `.\mvnw.cmd test` → `Tests run: 19, Failures: 0, Errors: 0, Skipped: 0`, `BUILD SUCCESS`.
 - `.\mvnw.cmd spring-boot:run` → `Started WalletApiApplication`, listening on port 8080.
 - `curl.exe` against the running app, with these observed results:
   - create accounts → `201`, ids 1 and 2, balance 0
@@ -245,8 +262,17 @@ Environment: Windows 11, Java 21.0.2, Spring Boot 4.2.0, Maven 3.9.12 via the wr
   - idempotent replay of 1,000 → same `transferId`, timestamp, and balances `6000` / `4000`
   - same key, different amount → `409 IDEMPOTENCY_KEY_REUSED`
   - unknown path → `404 NOT_FOUND`
-  - wrong method → `405 METHOD_NOT_ALLOWED`
+  - wrong method → `405 METHOD_NOT_ALLOWED` with `Allow: POST`
   - unsupported content type → `415 UNSUPPORTED_MEDIA_TYPE`
+  - fractional transfer amount, fractional `fromAccountId`, and fractional deposit → `400 INVALID_REQUEST`,
+    balances unchanged
+  - blank and whitespace-only `Idempotency-Key` headers (sent with a raw HTTP client, because curl
+    drops blank header values) → `400 INVALID_IDEMPOTENCY_KEY`, balances unchanged
+  - `Accept: application/xml` → error path returns its real `404 ACCOUNT_NOT_FOUND` in JSON;
+    success path returns `406 NOT_ACCEPTABLE` in JSON
+  - 20 simultaneous bidirectional transfers → 20× `201`, balances return to `1000` / `1000`
+  - replay of the durable transfer after a restart → identical body and timestamp,
+    balances still `900` / `100`
 - The H2 file on disk was 40,960 bytes after the run. After restart, balances were still
   `6000` / `4000`.
 

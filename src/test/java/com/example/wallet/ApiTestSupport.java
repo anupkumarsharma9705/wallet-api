@@ -13,6 +13,7 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -81,5 +82,14 @@ public abstract class ApiTestSupport {
             headers.set("Idempotency-Key", idempotencyKey);
         }
         return headers;
+    }
+
+    protected ResponseEntity<ApiError> postJsonExpectingError(String path, String json, HttpHeaders headers) {
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return rest.exchange(
+                path,
+                HttpMethod.POST,
+                new HttpEntity<>(json, headers),
+                ApiError.class);
     }
 }
